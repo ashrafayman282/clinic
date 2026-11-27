@@ -629,8 +629,11 @@ async function renderAdmin() {
     const old = (Date.now() - new Date(bk.last_backup_at).getTime()) / 3600000 > 36;
     bkHtml = `<div class="${old ? 'error' : 'card'}" style="margin:0">${old ? '⚠️ آخر نسخة احتياطية قديمة! راجعي سكربت Drive' : '✅ النسخ الاحتياطي يعمل'}<br><span class="muted">آخر نسخة: ${fmtTime(bk.last_backup_at)} · ${bk.patients_count} مريضة · ${bk.visits_count} زيارة · ${bk.payments_count} دفعة</span></div>`;
   }
-  const item = (t) => `<button class="card" data-tab="${t}" style="width:100%;text-align:right;font:inherit;cursor:pointer;display:flex;align-items:center;gap:12px;border-right:6px solid ${TABS[t][2]}"><span style="font-size:30px">${TABS[t][0]}</span><b style="font-size:18px">${TABS[t][1]}</b></button>`;
-  $('main').innerHTML = head('admin') + `<h3>النسخ الاحتياطي (Google Drive)</h3><div style="margin-bottom:14px">${bkHtml}</div>` + SUB.filter(t => t !== 'clinics' || state.ctx.is_owner).map(item).join('');
+  await refreshUnread();
+  const un = state.unread;
+  const item = (t) => `<button class="card" data-tab="${t}" style="width:100%;text-align:right;font:inherit;cursor:pointer;display:flex;align-items:center;gap:12px;border-right:6px solid ${TABS[t][2]}"><span style="font-size:30px">${TABS[t][0]}</span><b style="font-size:18px">${TABS[t][1]}</b>${t === 'reviews' && un > 0 ? `<span class="nbadge" style="position:static;margin-right:auto">${un}</span>` : ''}</button>`;
+  const alertBox = un > 0 ? `<button class="card" data-tab="reviews" style="width:100%;text-align:right;font:inherit;cursor:pointer;background:#fffaf0;border:2px solid #e0a800;margin-bottom:12px">🔔 <b>تنبيه: ${un} تقييم جديد من المريضات</b><br><span class="muted">اضغطي لمشاهدة التقييمات</span></button>` : '';
+  $('main').innerHTML = head('admin') + alertBox + `<h3>النسخ الاحتياطي (Google Drive)</h3><div style="margin-bottom:14px">${bkHtml}</div>` + SUB.filter(t => t !== 'clinics' || state.ctx.is_owner).map(item).join('');
 }
 
 // ---------- الموظفون ----------
@@ -838,6 +841,24 @@ function openClinicEdit(id) {
     <button class="btn sec" data-act="close" style="margin-top:8px">إغلاق</button>`);
 }
 
+// ---------- إلغاء حجز مدفوع: إرجاع أو رصيد ----------
+async function cancelAskPaid(id, name, from) {
+  if (!can('manage_refunds')) return false;
+  let a = null; try { a = await q(sb.from('visit_accounts').select('*').eq('visit_id', id).single()); } catch (e) { return false; }
+  const paid = Number(a && a.paid) || 0; if (paid <= 0) return false;
+  sheet(`<h2>إلغاء حجز مدفوع</h2>${name ? `<p><b>${esc(name)}</b></p>` : ''}
+    <div class="card" style="background:#faf3fc">المدفوع: <b>${money(paid)}</b><br><span class="muted">اختاري ما يحدث للمبلغ عند الإلغاء</span></div>
+    <form data-form="cancelpaid" data-id="${id}" data-paid="${paid}" data-from="${from || ''}">
+      <div class="field"><label><input style="width:20px;height:20px;padding:0;margin:0 0 0 8px;display:inline-block;vertical-align:middle" type="radio" name="cpk" value="refund" checked> ↩️ إرجاع المبلغ للمريضة</label></div>
+      <div class="field" id="cpmwrap"><label>طريقة الإرجاع</label><select id="cpm"><option value="cash">كاش</option><option value="ewallet">محفظة إلكترونية</option><option value="instapay">إنستا باي</option></select></div>
+      <div class="field"><label><input style="width:20px;height:20px;padding:0;margin:0 0 0 8px;display:inline-block;vertical-align:middle" type="radio" name="cpk" value="credit"> 💳 إضافة المبلغ لرصيد المريضة لكشف آخر</label></div>
+      <button class="btn" style="background:#d64545">تأكيد إلغاء الحجز</button></form>
+    <button class="btn sec" data-act="close" style="margin-top:8px">رجوع</button>`);
+  const updM = () => { $('cpmwrap').style.display = document.querySelector('input[name=cpk]:checked').value === 'refund' ? '' : 'none'; };
+  document.querySelectorAll('input[name=cpk]').forEach(r => r.addEventListener('change', updM));
+  return true;
+}
+
 // ---------- التقييمات ----------
 async function refreshUnread() { try { state.unread = can('view_reviews') ? Number(await rpc('unread_reviews')) : 0; } catch (e) { state.unread = 0; } renderNav(); }
 function onNewReview() {
@@ -877,7 +898,7 @@ document.addEventListener('click', async (e) => {
     else if (act === 'flt') { state.filter = el.dataset.f; paintToday(); }
     else if (act === 'status') {
       const to = el.dataset.to;
-      if (to === 'cancelled' && !confirm('هل أنتِ متأكدة من إلغاء الحجز؟')) return;
+      if (to === 'cancelled') { if (await cancelAskPaid(id)) return; if (!confirm('هل أنتِ متأكدة من إلغاء الحجز؟')) return; }
       await rpc('set_visit_status', { p_visit_id: id, p_new: to }); await renderToday(true);
     }
     else if (act === 'postpone') openPostpone(id);
@@ -946,6 +967,7 @@ document.addEventListener('click', async (e) => {
     else if (act === 'fupost') { const x = state.fu.list[Number(el.dataset.i)]; openPostpone(x.visit_id, x.name); }
     else if (act === 'fucancel') {
       const x = state.fu.list[Number(el.dataset.i)];
+      if (await cancelAskPaid(x.visit_id, x.name, 'fu')) return;
       if (!confirm('إلغاء حجز ' + x.name + '؟')) return;
       await rpc('set_visit_status', { p_visit_id: x.visit_id, p_new: 'cancelled' }); toast('تم إلغاء الحجز'); await loadFollow();
     }
@@ -1002,6 +1024,12 @@ document.addEventListener('submit', async (e) => {
       const refund = f.dataset.kind === 'refund';
       await rpc('add_adjustment', { p_visit_id: f.dataset.id, p_kind: f.dataset.kind, p_amount: Number($('aam').value), p_method: refund ? $('ameth').value : null, p_reason: $('arz').value });
       toast(refund ? 'تم تسجيل الإرجاع ✅' : 'تمت الإضافة على الحساب ✅'); await openPay(f.dataset.id);
+    } else if (kind === 'cancelpaid') {
+      const pk = document.querySelector('input[name=cpk]:checked').value, amt = Number(f.dataset.paid), vid = f.dataset.id;
+      await rpc('add_adjustment', { p_visit_id: vid, p_kind: 'refund', p_amount: amt, p_method: pk === 'credit' ? 'credit' : $('cpm').value, p_reason: 'إلغاء الحجز' });
+      try { await rpc('set_visit_status', { p_visit_id: vid, p_new: 'cancelled' }); }
+      catch (e2) { toast('تم تسجيل ' + (pk === 'credit' ? 'الرصيد' : 'الإرجاع') + ' لكن فشل الإلغاء: ' + errMsg(e2) + ' — ألغي الحجز يدويًا', true); closeModal(); return; }
+      toast(pk === 'credit' ? 'تم إلغاء الحجز وإضافة المبلغ لرصيد المريضة ✅' : 'تم إلغاء الحجز وإرجاع المبلغ ✅'); closeModal();
     } else if (kind === 'creditadd') {
       await rpc('add_credit', { p_patient_id: f.dataset.pid, p_amount: Number($('cam').value), p_method: $('cmeth').value, p_note: $('cnote').value || null });
       toast('تمت إضافة الرصيد ✅'); await openProfile(f.dataset.pid);
